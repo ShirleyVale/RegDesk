@@ -23,8 +23,12 @@ QTabBar::tab:selected {color:#007d73;border-bottom:3px solid #008579;font-weight
 QTableView,QListWidget,QPlainTextEdit {background:white;alternate-background-color:#f6f9fc;border:1px solid #dce6ec;selection-background-color:#c4ede8;selection-color:#123742;border-radius:4px;}
 QTableView::item {padding:0px 6px;}
 QHeaderView::section {background:#eaf1f6;padding:7px;color:#3b566c;border:none;border-right:1px solid #dce6ec;font-weight:600;}
-QComboBox,QLineEdit,QSpinBox,QDoubleSpinBox {background:white;padding:6px 9px;border:1px solid #cbd9e3;border-radius:5px;min-width:56px;}
+QComboBox,QLineEdit {background:white;padding:6px 9px;border:1px solid #cbd9e3;border-radius:5px;min-width:56px;}
+QComboBox#plotKind {min-width:135px;}
+QSpinBox,QDoubleSpinBox {min-height:32px;min-width:70px;}
 QListWidget::item {padding:6px;}
 QToolTip {background:white;color:#17324e;}
 QStatusBar {background:#e7eff5;color:#2e526d;}
 QSplitter::handle {background:#edf2f6;}
+QComboBox:disabled,QLineEdit:disabled,QDoubleSpinBox:disabled,QSpinBox:disabled,QPushButton:disabled,QPushButton#primary:disabled,#side QPushButton:disabled {color:#80929e;background:#edf1f4;border:1px solid #dfe6ea;}
+QPushButton:pressed,#side QPushButton:pressed,QPushButton#primary:pressed {background:#075d58;color:white;}

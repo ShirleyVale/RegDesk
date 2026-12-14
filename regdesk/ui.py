@@ -6,7 +6,15 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, Signal
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QModelIndex,
+    Qt,
+    QThread,
+    Signal,
+    QTimer,
+    QEvent,
+)
 from PySide6.QtGui import QColor, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -30,6 +38,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QSplitter,
+    QStyledItemDelegate,
+    QStackedWidget,
     QTableView,
     QTabWidget,
     QVBoxLayout,
@@ -92,7 +102,7 @@ def row(owner, *items):
     return r
 
 
-def ask(owner, title, items, hint=""):
+def ask(owner, title, items, hint="", setup=None):
     w = QDialog(owner)
     w.setWindowTitle(title)
     w.setMinimumWidth(460)
@@ -102,12 +112,15 @@ def ask(owner, title, items, hint=""):
     v.addLayout(f)
     for k, i in items:
         f.addRow(k, i)
-    if hint:
-        v.addWidget(label(hint))
+    info = label(hint)
+    v.addWidget(info)
     b = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
     b.button(QDialogButtonBox.Ok).setText("确定")
     b.button(QDialogButtonBox.Cancel).setText("取消")
-    b.accepted.connect(w.accept)
+    if setup:
+        setup(w, f, info, b)
+    else:
+        b.accepted.connect(w.accept)
     b.rejected.connect(w.reject)
     v.addWidget(b)
     # Keep the form alive until the caller has consumed all field values.
@@ -175,6 +188,32 @@ class Grid(QTableView):
         self.horizontalHeader().setStretchLastSection(True)
 
 
+class FeatureDelegate(QStyledItemDelegate):
+    """Click anywhere on a feature, without double-toggling the indicator."""
+
+    def editorEvent(self, event, model, option, index):
+        if (
+            event.type()
+            in (
+                QEvent.MouseButtonPress,
+                QEvent.MouseButtonDblClick,
+                QEvent.MouseButtonRelease,
+            )
+            and event.button() == Qt.LeftButton
+        ):
+            if event.type() == QEvent.MouseButtonRelease and option.rect.contains(
+                event.position().toPoint()
+            ):
+                checked = index.data(Qt.CheckStateRole) == Qt.Checked.value
+                return model.setData(
+                    index,
+                    (Qt.Unchecked if checked else Qt.Checked).value,
+                    Qt.CheckStateRole,
+                )
+            return False
+        return super().editorEvent(event, model, option, index)
+
+
 class Job(QThread):
     done = Signal(object)
     failed = Signal(str)
@@ -193,7 +232,7 @@ class Job(QThread):
 class Desk(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RegDesk   /   通用数据集回归建模与预处理工具")
+        self.setWindowTitle("RegDesk 1.0.1   /   通用数据集回归建模与预处理工具")
         self.resize(1280, 810)
         self.setMinimumSize(980, 640)
         self.tables = {}
@@ -223,19 +262,24 @@ class Desk(QMainWindow):
         self.list.currentTextChanged.connect(self.select)
         s.addWidget(self.list, 1)
         s.addWidget(btn("合并与连接", self.join))
-        s.addWidget(btn("移除当前表", self.remove))
+        self.remove_btn = btn("移除当前表", self.remove)
+        s.addWidget(self.remove_btn)
         s.addWidget(btn("使用帮助", self.help))
         panel = QWidget()
         h.addWidget(panel, 1)
         v = box(panel, pad=19)
         self.title = label("新建分析", "title")
         self.status = label("从左侧导入数据，或加载金融示例。")
+        self.undo_btn = btn("撤销", self.undo)
+        self.export_btn = btn("导出数据", self.export, True)
+        for button in (self.undo_btn, self.export_btn, self.remove_btn):
+            button.setEnabled(False)
         row(
             v,
             self.title,
             None,
-            btn("撤销", self.undo),
-            btn("导出数据", self.export, True),
+            self.undo_btn,
+            self.export_btn,
         )
         v.addWidget(self.status)
         self.tabs = QTabWidget()
@@ -279,6 +323,7 @@ class Desk(QMainWindow):
         row(
             p,
             btn("预处理", self.process, True),
+            btn("按列筛选", lambda: self.process(filtering=True)),
             btn("添加行", self.append),
             btn("删除选中行", self.delete),
             None,
@@ -297,9 +342,12 @@ class Desk(QMainWindow):
         p = page("探索绘图")
         self.plot = Canvas()
         self.kind = choice(PLOTS)
+        self.kind.setObjectName("plotKind")
         self.kind.setMinimumWidth(155)
         self.x, self.y = choice(), choice()
-        row(
+        self.save_plot = btn("保存图像", lambda: self.savepic(self.plot))
+        self.save_plot.setEnabled(False)
+        plot_row = row(
             p,
             self.kind,
             "X",
@@ -307,9 +355,20 @@ class Desk(QMainWindow):
             "Y",
             self.y,
             btn("绘制", self.draw, True),
-            btn("保存图像", lambda: self.savepic(self.plot)),
+            self.save_plot,
         )
-        p.addWidget(label("单变量图只读取 X。折线按当前行顺序连接，趋势线仅作描述。"))
+        plot_row.setStretch(2, 1)
+        plot_row.setStretch(4, 1)
+        self.order = choice(["按 X 升序", "按原行顺序"])
+        self.order.setMinimumWidth(140)
+        self.use_date = btn("按日期查看", self.plot_dates)
+        self.plot_hint = label("")
+        row(p, self.order, self.use_date, self.plot_hint).setStretch(2, 1)
+        self.redraw = QTimer(self)
+        self.redraw.setSingleShot(True)
+        self.redraw.timeout.connect(self.draw)
+        for widget in (self.kind, self.x, self.y, self.order):
+            widget.currentIndexChanged.connect(self.plot_changed)
         p.addWidget(self.plot, 1)
         p = page("回归建模")
         area = box(h=True)
@@ -319,8 +378,11 @@ class Desk(QMainWindow):
         self.target = choice()
         left.addWidget(label("因变量 Y    /    选择数值目标", "score"))
         left.addWidget(self.target)
-        left.addWidget(label("自变量 X    /    可多选", "score"))
+        self.feature_hint = label("自变量 X    /    可多选", "score")
+        left.addWidget(self.feature_hint)
         self.features = QListWidget()
+        self.features.setItemDelegate(FeatureDelegate(self.features))
+        self.features.itemChanged.connect(self.feature_count)
         left.addWidget(self.features)
         row(
             left,
@@ -345,6 +407,7 @@ class Desk(QMainWindow):
         self.alpha.setRange(0.00001, 100000)
         self.alpha.setValue(1)
         self.alpha.setEnabled(False)
+        self.alpha.setToolTip("仅岭回归和套索回归使用正则强度。")
         self.method.currentIndexChanged.connect(
             lambda i: self.alpha.setEnabled(i in (1, 2))
         )
@@ -354,7 +417,7 @@ class Desk(QMainWindow):
             ("测试比例 %", self.percent),
             ("交叉验证折数", self.folds),
             ("随机种子", self.seed),
-            ("正则强度 α", self.alpha),
+            ("正则强度 α（岭 / 套索）", self.alpha),
         ]:
             form.addRow(k, i)
         right.addWidget(
@@ -369,7 +432,26 @@ class Desk(QMainWindow):
         row(right, btn("读取配置", self.loadconfig), btn("运行回归", self.run, True))
         self.target.currentTextChanged.connect(self.refresh_features)
         self.time.currentTextChanged.connect(self.refresh_features)
-        p = page("验证结果")
+        result_page = page("验证结果")
+        self.results_stack = QStackedWidget()
+        result_page.addWidget(self.results_stack)
+        empty = QWidget()
+        empty_box = box(empty, pad=30)
+        empty_box.addStretch()
+        empty_box.addWidget(label("当前表还没有验证结果", "title"))
+        empty_box.addWidget(
+            label("请选择因变量和自变量并运行回归。切换或编辑数据表后需要重新运行。")
+        )
+        row(
+            empty_box,
+            btn("前往回归建模", lambda: self.tabs.setCurrentIndex(3), True),
+            None,
+        )
+        empty_box.addStretch()
+        self.results_stack.addWidget(empty)
+        results = QWidget()
+        self.results_stack.addWidget(results)
+        p = box(results)
         self.score = label("", "score")
         row(
             p,
@@ -403,7 +485,6 @@ class Desk(QMainWindow):
         p.addWidget(self.log)
         p.addWidget(btn("导出记录", self.savelog))
         self.tabs.currentChanged.connect(self.tab)
-        self.tabs.setTabEnabled(4, False)
         self.tabs.setEnabled(False)
         self.statusBar().showMessage(
             "就绪    /    Ctrl+O 导入文件     Ctrl+Z 撤销当前表的上一次编辑"
@@ -422,7 +503,11 @@ class Desk(QMainWindow):
 
     def warn(self, t):
         self.statusBar().showMessage("操作未完成")
-        QMessageBox.warning(self, "请检查输入", t)
+        dlg = QMessageBox(QMessageBox.Warning, "请检查输入", "", QMessageBox.Ok, self)
+        dlg.setTextFormat(Qt.PlainText)
+        dlg.setText(t)
+        dlg.exec()
+        dlg.deleteLater()
 
     def record(self, t):
         self.log.appendPlainText(
@@ -457,8 +542,13 @@ class Desk(QMainWindow):
         self.tabs.setEnabled(bool(self.current))
         self.tabs.setVisible(bool(self.current))
         self.welcome.setVisible(not self.current)
-        self.tabs.setTabEnabled(4, False)
+        self.results_stack.setCurrentIndex(0)
+        self.undo_btn.setEnabled(bool(self.history.get(self.current)))
+        self.export_btn.setEnabled(bool(self.current))
+        self.remove_btn.setEnabled(bool(self.current))
         self.result = None
+        self.redraw.stop()
+        self.save_plot.setEnabled(False)
         self.plot.figure.clear()
         self.plot.draw_idle()
         d = self.df if self.current else pd.DataFrame()
@@ -484,6 +574,16 @@ class Desk(QMainWindow):
             if {"组合收益率", "日期", "市场因子"} <= set(d):
                 self.target.setCurrentText("组合收益率")
                 self.time.setCurrentText("日期")
+            self.date_column = next(
+                (
+                    c
+                    for c in d
+                    if pd.api.types.is_datetime64_any_dtype(d[c])
+                    or c.lower()
+                    in ("日期", "时间", "日期时间", "date", "datetime", "timestamp")
+                ),
+                None,
+            )
             self.features.clear()
             self.refresh_features()
             if self.time.currentIndex() > 0:
@@ -493,11 +593,16 @@ class Desk(QMainWindow):
     def tab(self, i):
         if i == 1 and self.current:
             self.stats.showdata(profile(self.df))
+        if i == 2 and self.current:
+            self.plot_changed()
+        else:
+            self.redraw.stop()
 
     def refresh_features(self, *_):
         if not self.current:
             return
         selected = self.selected()
+        self.features.blockSignals(True)
         self.features.clear()
         for c in self.df:
             if c == self.target.currentText() or (
@@ -506,6 +611,11 @@ class Desk(QMainWindow):
                 continue
             item = QListWidgetItem(c, self.features)
             item.setCheckState(Qt.Checked if c in selected else Qt.Unchecked)
+        self.features.blockSignals(False)
+        self.feature_count()
+
+    def feature_count(self):
+        self.feature_hint.setText(f"自变量 X    /    已勾选 {len(self.selected())} 项")
 
     def selected(self):
         return [
@@ -515,8 +625,12 @@ class Desk(QMainWindow):
         ]
 
     def check(self, on):
+        self.features.blockSignals(True)
         for i in range(self.features.count()):
             self.features.item(i).setCheckState(Qt.Checked if on else Qt.Unchecked)
+        self.features.blockSignals(False)
+        self.feature_count()
+        self.statusBar().showMessage(self.feature_hint.text())
 
     def async_run(self, fn, after):
         if self.job and self.job.isRunning():
@@ -586,6 +700,9 @@ class Desk(QMainWindow):
             del self.tables[k], self.history[k]
 
     def update_table(self, d, why, save=True):
+        if save and d.equals(self.df):
+            self.record(why + "，数据没有变化")
+            return
         h = self.history[self.current]
         if save:
             h.append(self.df)
@@ -603,6 +720,8 @@ class Desk(QMainWindow):
             and self.history[self.current]
         ):
             self.update_table(self.history[self.current].pop(), "撤销", False)
+        elif self.centralWidget().isEnabled():
+            self.statusBar().showMessage("当前没有可撤销的修改。")
 
     def edit(self, i, j, v):
         try:
@@ -646,7 +765,7 @@ class Desk(QMainWindow):
         ):
             self.update_table(self.df.drop(index=list(idx)), f"删除 {len(idx)} 行")
 
-    def process(self):
+    def process(self, filtering=False):
         op, c, cond, arg = (
             choice(OPS),
             choice(self.df.columns),
@@ -655,31 +774,85 @@ class Desk(QMainWindow):
         )
         c.setCurrentIndex(max(0, self.grid.currentIndex().column()))
 
-        def toggle(i):
-            cond.setEnabled(i == 2)
-            arg.setEnabled(i in (2, 5, 13, 20))
-            c.setEnabled(i not in (0, 20))
+        result = None
 
-        op.currentIndexChanged.connect(toggle)
-        toggle(0)
-        if ask(
-            self,
-            "数据预处理",
-            [("操作", op), ("字段", c), ("筛选条件", cond), ("值或新列名", arg)],
-            "类型转换失败会置空。滞后、差分和变化率按当前行顺序计算。建模时推荐保留缺失值，由模型在训练折内填补。",
+        def setup(dialog, form, info, buttons):
+            def toggle(i):
+                needs_value = i in (2, 5, 13, 20)
+                form.setRowVisible(c, i not in (0, 20))
+                form.setRowVisible(cond, i == 2)
+                form.setRowVisible(arg, needs_value)
+                arg.clear()
+                if needs_value:
+                    caption = {2: "筛选值", 13: "填补值"}.get(i, "新列名")
+                    form.labelForField(arg).setText(caption)
+                    arg.setPlaceholderText("请输入" + caption)
+                hints = {
+                    0: "按整行内容去重，保留第一条。要设置字段和筛选条件，请将操作切换为“按列筛选”。",
+                    1: "只删除所选字段为空的行。",
+                    2: "只保留符合条件的行。例如选择市场因子、大于号，填入 0，即可保留市场因子为正的行。",
+                    6: "无法转换为数值的单元格会置空。",
+                    7: "无法解析的日期会置空。",
+                    19: "将删除所选字段，确认后可用撤销恢复。",
+                    20: "输入一个尚未使用的列名，在表格右侧添加空列。",
+                }
+                tip = "选择需要处理的字段，点击确定后应用到当前表。"
+                if 10 <= i <= 14:
+                    tip = "此操作基于当前表。若要验证模型，建议由训练管道处理缺失和标准化。"
+                if i in (16, 17, 18):
+                    tip = "按当前行顺序计算。请先按日期排序，确保表内只有一个序列。"
+                info.setText(hints.get(i, tip))
+                buttons.button(QDialogButtonBox.Ok).setText(
+                    "应用筛选" if i == 2 else "确定"
+                )
+                QTimer.singleShot(0, dialog.adjustSize)
+
+            def apply():
+                nonlocal result
+                if not arg.isHidden() and not arg.text().strip():
+                    info.setText("请先输入" + form.labelForField(arg).text() + "。")
+                    arg.setFocus()
+                    return
+                try:
+                    result = change(
+                        self.df,
+                        op.currentText(),
+                        c.currentText(),
+                        arg.text(),
+                        cond.currentText(),
+                    )
+                except (TypeError, ValueError, OverflowError) as exc:
+                    if op.currentIndex() == 2:
+                        info.setText(
+                            "筛选未应用。请检查字段类型和筛选值，确保至少有一行符合条件。"
+                        )
+                    else:
+                        info.setText("未应用更改。" + str(exc))
+                    return
+                dialog.accept()
+
+            op.currentIndexChanged.connect(toggle)
+            toggle(op.currentIndex())
+            buttons.accepted.connect(apply)
+
+        if filtering:
+            op.setCurrentText("按列筛选")
+        if (
+            ask(
+                self,
+                "数据预处理",
+                [("操作", op), ("字段", c), ("筛选条件", cond), ("值或新列名", arg)],
+                setup=setup,
+            )
+            and result is not None
         ):
-            vals = op.currentText(), c.currentText(), arg.text(), cond.currentText()
             self.update_table(
-                change(self.df, *vals),
+                result,
                 " ".join(
-                    v
-                    for v in [
-                        vals[0],
-                        vals[1] if c.isEnabled() else "",
-                        vals[3] if cond.isEnabled() else "",
-                        vals[2] if arg.isEnabled() else "",
-                    ]
-                    if v
+                    [op.currentText()]
+                    + ([c.currentText()] if not c.isHidden() else [])
+                    + ([cond.currentText()] if not cond.isHidden() else [])
+                    + ([arg.text()] if not arg.isHidden() else [])
                 ),
             )
 
@@ -744,12 +917,61 @@ class Desk(QMainWindow):
                 )
             )
 
+    def plot_dates(self):
+        if self.date_column:
+            self.x.setCurrentText(self.date_column)
+            self.order.setCurrentIndex(0)
+            self.draw()
+
+    def plot_changed(self):
+        if not self.current or self.tabs.currentIndex() != 2:
+            return
+        k = self.kind.currentIndex()
+        self.x.setEnabled(k != 4)
+        self.y.setEnabled(k in (0, 1))
+        self.order.setVisible(k == 1)
+        self.use_date.setVisible(k == 1 and bool(getattr(self, "date_column", None)))
+        self.save_plot.setEnabled(False)
+        self.plot_hint.setText("正在更新图像…")
+        self.redraw.start(120)
+
     def draw(self):
-        self.plot.explore(
-            self.df, self.kind.currentText(), self.x.currentText(), self.y.currentText()
+        self.redraw.stop()
+        if not self.current:
+            return
+        k = self.kind.currentIndex()
+        self.save_plot.setEnabled(False)
+        try:
+            message = self.plot.explore(
+                self.df,
+                self.kind.currentText(),
+                self.x.currentText(),
+                self.y.currentText(),
+                sort_x=self.order.currentIndex() == 0,
+            )
+        except (TypeError, ValueError, OverflowError) as e:
+            self.plot.figure.clear()
+            self.plot.draw_idle()
+            self.plot_hint.setText(str(e))
+            self.statusBar().showMessage("未绘制，请检查图形和字段类型。")
+            return
+        hints = [
+            "散点图使用两个数值字段，趋势线仅作描述。",
+            "",
+            "直方图只使用 X，显示数值分布。",
+            "箱线图只使用 X，显示中位数与离群点。",
+            "热图自动选取前 20 个数值字段，无需指定 X、Y。",
+            "频数图只使用 X，显示最常见的 15 类。",
+        ]
+        self.plot_hint.setText(message or hints[k])
+        self.save_plot.setEnabled(True)
+        self.statusBar().showMessage(
+            "已更新" + self.kind.currentText() + "，更换选项会自动重绘。"
         )
 
     def run(self):
+        if not self.selected():
+            return self.warn("请在左侧勾选至少一个自变量，单击变量名称即可勾选。")
         cfg = dict(
             target=self.target.currentText(),
             features=self.selected(),
@@ -776,7 +998,7 @@ class Desk(QMainWindow):
         self.diag.diagnostics(r)
         self.second = False
         self.rtabs.setCurrentIndex(0)
-        self.tabs.setTabEnabled(4, True)
+        self.results_stack.setCurrentIndex(1)
         self.tabs.setCurrentIndex(4)
         self.record(
             json.dumps(r["config"], ensure_ascii=False) + "   " + self.score.text()
@@ -820,6 +1042,7 @@ class Desk(QMainWindow):
         )
         if f:
             canvas.figure.savefig(f, dpi=180)
+            self.record("已保存图像 " + Path(f).name)
 
     def savelog(self):
         f, _ = QFileDialog.getSaveFileName(
@@ -827,6 +1050,7 @@ class Desk(QMainWindow):
         )
         if f:
             Path(f).write_text(self.log.toPlainText(), encoding="utf-8")
+            self.statusBar().showMessage("已保存记录 " + Path(f).name)
 
     def report(self):
         dest = QFileDialog.getExistingDirectory(self, "选择存放结果包的目录")
@@ -879,6 +1103,7 @@ class Desk(QMainWindow):
             item.setCheckState(
                 Qt.Checked if item.text() in cfg["features"] else Qt.Unchecked
             )
+        self.record("配置已读取，请点击“运行回归”更新结果。")
 
     def help(self):
         QMessageBox.information(

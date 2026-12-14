@@ -111,9 +111,19 @@ class Workflow(unittest.TestCase):
         app = create_app()
         w = Desk()
         from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QDialogButtonBox
+
         w.example()
         for action in (w.process, w.join):
-            QTimer.singleShot(5, lambda: app.activeModalWidget().accept())
+            QTimer.singleShot(
+                5,
+                lambda: (
+                    app.activeModalWidget()
+                    .findChild(QDialogButtonBox)
+                    .button(QDialogButtonBox.Ok)
+                    .click()
+                ),
+            )
             action()
         pd.testing.assert_frame_equal(w.df, self.d)
         self.assertEqual(w.selected(), self.f)
