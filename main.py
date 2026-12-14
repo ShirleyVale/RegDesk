@@ -82,6 +82,51 @@ def main():
         r = window.result
         window.bundle(folder)
         assert abs(r["metrics"].iloc[0]["R²"] - 0.719153) < 0.00001
+        # Exercise the packaged comparison and automatic workflows through Qt.
+        window.list.setCurrentRow(0)
+
+        def confirm_auto():
+            dlg = app.activeModalWidget()
+            dlg.grab().save(str(folder / "auto-plan.png"))
+            dlg.start.click()
+
+        def confirm_merge():
+            dlg = app.activeModalWidget()
+            dlg.grab().save(str(folder / "comparison.png"))
+            QTimer.singleShot(120, confirm_auto)
+            dlg.run.click()
+
+        QTimer.singleShot(100, confirm_merge)
+        window.compare_dialog()
+        assert window.job.wait(120000)
+        snap("automatic")
+        assert window.rtabs.currentIndex() == 3
+        assert len(window.result["board"]) == 9
+        assert window.result["config"]["method"] == "套索回归 Lasso"
+        output = window.bundle(folder)
+        assert (output / "自动分析报告.html").is_file()
+        window.rtabs.setCurrentIndex(4)
+        snap("ranking")
+        # Two independent time windows share a schema but have different samples.
+        merged = window.df
+        window.put("前半段", merged.iloc[:120].reset_index(drop=True))
+        window.put("后半段", merged.iloc[120:].reset_index(drop=True))
+
+        def compare_windows():
+            dlg = app.activeModalWidget()
+            dlg.other.setCurrentText("前半段")
+            QTimer.singleShot(120, confirm_auto)
+            dlg.pair.click()
+
+        QTimer.singleShot(100, compare_windows)
+        window.compare_dialog()
+        assert window.job.wait(120000)
+        for _ in range(5):
+            app.processEvents()
+        assert window.pair_window.isEnabled() and window.pair_window.isVisible()
+        window.pair_window.grab().save(str(folder / "paired.png"))
+        assert len(window.pair_window.out[0]) == 2
+        window.pair_window.accept()
         (folder / "OK.txt").write_text("RegDesk self-test passed")
         return 0
     return app.exec()

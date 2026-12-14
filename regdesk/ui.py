@@ -8,12 +8,12 @@ import numpy as np
 import pandas as pd
 from PySide6.QtCore import (
     QAbstractTableModel,
+    QEvent,
     QModelIndex,
     Qt,
     QThread,
-    Signal,
     QTimer,
-    QEvent,
+    Signal,
 )
 from PySide6.QtGui import QColor, QShortcut
 from PySide6.QtWidgets import (
@@ -38,10 +38,11 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSpinBox,
     QSplitter,
-    QStyledItemDelegate,
     QStackedWidget,
+    QStyledItemDelegate,
     QTableView,
     QTabWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -232,11 +233,12 @@ class Job(QThread):
 class Desk(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("RegDesk 1.0.1   /   通用数据集回归建模与预处理工具")
+        self.setWindowTitle("RegDesk 1.1.0   /   通用数据集回归建模与预处理工具")
         self.resize(1280, 810)
         self.setMinimumSize(980, 640)
         self.tables = {}
         self.history = {}
+        self.origins = {}
         self.result = None
         self.job = None
         self.current = ""
@@ -272,12 +274,18 @@ class Desk(QMainWindow):
         self.status = label("从左侧导入数据，或加载金融示例。")
         self.undo_btn = btn("撤销", self.undo)
         self.export_btn = btn("导出数据", self.export, True)
+        self.auto_btn = btn("自动分析", self.auto_dialog, True)
+        self.compare_btn = btn("多表对比", self.compare_dialog)
+        self.auto_btn.setEnabled(False)
+        self.compare_btn.setEnabled(False)
         for button in (self.undo_btn, self.export_btn, self.remove_btn):
             button.setEnabled(False)
         row(
             v,
             self.title,
             None,
+            self.auto_btn,
+            self.compare_btn,
             self.undo_btn,
             self.export_btn,
         )
@@ -300,12 +308,13 @@ class Desk(QMainWindow):
         home.addWidget(preview)
         home.addWidget(
             label(
-                "先在组合收益表中删除重复行，再按日期连接市场因子。进入回归建模页，检查变量并运行。"
+                "一键体验自动分析，或加载两张表手动操作。导入自己的数据后，可自动选择模型、对比表格和导出中文报告。"
             )
         )
         row(
             home,
-            btn("加载金融示例", self.example, True),
+            btn("一键分析示例", self.auto_example, True),
+            btn("加载金融示例", self.example),
             btn("选择自己的数据", self.local),
             None,
         )
@@ -466,6 +475,14 @@ class Desk(QMainWindow):
             self.out.append(g)
             self.rtabs.addTab(g, name)
         self.diag = Canvas()
+        self.summary = QTextBrowser()
+        self.rtabs.addTab(self.summary, "分析结论")
+        self.extra = []
+        for name in ["模型排名", "变量贡献", "字段检查"]:
+            g = Grid()
+            self.extra.append(g)
+            self.rtabs.addTab(g, name)
+        self.rtabs.currentChanged.connect(self.result_tab)
         split = QSplitter(Qt.Vertical)
         split.addWidget(self.rtabs)
         split.addWidget(self.diag)
@@ -473,11 +490,13 @@ class Desk(QMainWindow):
         p.addWidget(split, 1)
         self.note = label("")
         self.note.setMaximumHeight(54)
+        self.flip_btn = btn("切换诊断图", self.flip)
+        self.diag_save = btn("保存图像", lambda: self.savepic(self.diag))
         row(
             p,
             self.note,
-            btn("切换诊断图", self.flip),
-            btn("保存图像", lambda: self.savepic(self.diag)),
+            self.flip_btn,
+            self.diag_save,
         ).setStretch(0, 1)
         p = page("操作记录")
         self.log = QPlainTextEdit()
@@ -544,6 +563,8 @@ class Desk(QMainWindow):
         self.welcome.setVisible(not self.current)
         self.results_stack.setCurrentIndex(0)
         self.undo_btn.setEnabled(bool(self.history.get(self.current)))
+        self.auto_btn.setEnabled(bool(self.current))
+        self.compare_btn.setEnabled(bool(self.current))
         self.export_btn.setEnabled(bool(self.current))
         self.remove_btn.setEnabled(bool(self.current))
         self.result = None
@@ -698,6 +719,7 @@ class Desk(QMainWindow):
             k = self.current
             self.list.takeItem(self.list.currentRow())
             del self.tables[k], self.history[k]
+            self.origins.pop(k, None)
 
     def update_table(self, d, why, save=True):
         if save and d.equals(self.df):
@@ -916,6 +938,102 @@ class Desk(QMainWindow):
                     else ""
                 )
             )
+            self.origins[self.current] = self.log.toPlainText().splitlines()[-1]
+
+    def auto_example(self):
+        from .compare import merge_tables
+
+        self.example()
+        a = self.current
+        b = list(self.tables)[-1]
+        d, note = merge_tables(self.df, self.tables[b], "左连接", "日期", "日期", True)
+        self.put("示例分析", d)
+        self.origins[self.current] = f"{a} 与 {b} 按日期左连接。" + note
+        self.record(self.origins[self.current])
+        self.automate("组合收益率", "日期", False)
+
+    def auto_dialog(self):
+        from .workflows import AutoDialog
+
+        dialog = AutoDialog(self, self.df)
+        if dialog.exec():
+            self.automate(*dialog.params())
+        elif dialog.next_action == "manual":
+            self.tabs.setCurrentIndex(3)
+        elif dialog.next_action == "multi":
+            QTimer.singleShot(0, self.compare_dialog)
+        dialog.deleteLater()
+
+    def automate(self, target, time, dedup):
+        from .automatic import analyze
+
+        data = self.df
+        source = self.origins.get(self.current, "")
+        self.async_run(
+            lambda: analyze(data, target, time, dedup, source), self.auto_ready
+        )
+        self.statusBar().showMessage(
+            "正在比较 9 组候选配置、评估留出误差并分析变量贡献，请稍候…"
+        )
+
+    def auto_ready(self, output):
+        data, r = output
+        if not data.equals(self.df):
+            name = self.current
+            self.put(name + "（分析副本）", data)
+            self.origins[self.current] = self.origins.get(name, "")
+            self.dirty = True
+        self.apply_config(r["config"])
+        self.display(r)
+        self.record(
+            "自动分析完成。可查看模型排名、变量贡献和字段检查，或在回归建模页手动调整。"
+        )
+
+    def compare_dialog(self):
+        from .compare import compare_models
+        from .workflows import AutoDialog, TablesDialog
+
+        if len(self.tables) < 2:
+            return self.warn("请先导入另一张表，或加载金融示例。")
+        dlg = TablesDialog(self)
+        accepted = dlg.exec()
+        dlg.deleteLater()
+        if not accepted:
+            return
+        if dlg.action == "pair":
+            inputs = {self.current: self.df, dlg.other.currentText(): dlg.b}
+            config = AutoDialog(self, self.df, dlg.b)
+            if config.exec():
+                params = config.params()
+                self.async_run(lambda: compare_models(inputs, *params), self.pair_ready)
+                self.statusBar().showMessage("正在使用共同字段分别训练两组模型…")
+            elif config.next_action == "manual":
+                self.tabs.setCurrentIndex(3)
+            config.deleteLater()
+            return
+        self.put("合并结果", dlg.output)
+        self.origins[self.current] = dlg.origin
+        self.dirty = True
+        self.record(dlg.origin)
+        if dlg.action == "auto":
+            self.auto_dialog()
+
+    def pair_ready(self, out):
+        from .workflows import PairReport
+
+        self.record("两表回归对比完成。" + out[1])
+        self.pair_window = PairReport(self, out)
+        self.pair_window.open()
+
+    def result_tab(self, i):
+        for w in (self.diag, self.flip_btn, self.diag_save):
+            w.setVisible(i < 3)
+        if self.result is not None:
+            self.note.setText(
+                self.result["notes"]
+                if i < 3
+                else "导出结果包可获得中文 HTML 报告、模型排名、字段检查和诊断图。切换至验证指标可查看图形。"
+            )
 
     def plot_dates(self):
         if self.date_column:
@@ -997,7 +1115,19 @@ class Desk(QMainWindow):
         self.note.setToolTip(r["notes"])
         self.diag.diagnostics(r)
         self.second = False
-        self.rtabs.setCurrentIndex(0)
+        auto = "summary" in r
+        for i in range(3, 7):
+            self.rtabs.setTabVisible(i, auto)
+        if auto:
+            from .automatic import html_report
+
+            self.summary.setHtml(html_report(r))
+            for g, key in zip(self.extra, ["board", "importance", "audit"]):
+                g.showdata(r[key])
+            self.extra[0].setColumnWidth(0, 180)
+            self.extra[2].setColumnWidth(1, 240)
+        self.rtabs.setCurrentIndex(3 if auto else 0)
+        self.result_tab(self.rtabs.currentIndex())
         self.results_stack.setCurrentIndex(1)
         self.tabs.setCurrentIndex(4)
         self.record(
@@ -1061,6 +1191,23 @@ class Desk(QMainWindow):
         path = dest / datetime.now().strftime("RegDesk_%Y%m%d_%H%M%S_%f")
         path.mkdir()
         r = self.result
+        if "summary" in r:
+            from .automatic import html_report
+
+            for title, key in [
+                ("模型排名", "board"),
+                ("变量贡献", "importance"),
+                ("字段检查", "audit"),
+            ]:
+                r[key].to_csv(
+                    path / (title + ".csv"), index=False, encoding="utf-8-sig"
+                )
+            (path / "自动分析报告.html").write_text(
+                html_report(r, True), encoding="utf-8"
+            )
+            (path / "分析结论.txt").write_text(
+                "\n\n".join(k + "\n" + v for k, v in r["summary"]), encoding="utf-8"
+            )
         for n, k in zip(
             ["验证指标", "模型参数", "测试明细"], ["metrics", "coef", "detail"]
         ):
@@ -1091,6 +1238,10 @@ class Desk(QMainWindow):
             cfg["features"] + [cfg["target"]] + ([cfg["time"]] if cfg["time"] else [])
         ) <= set(self.df):
             raise ValueError("配置中的字段与当前表不符。")
+        self.apply_config(cfg)
+        self.record("配置已读取，请点击“运行回归”更新结果。")
+
+    def apply_config(self, cfg):
         self.target.setCurrentText(cfg["target"])
         self.time.setCurrentIndex(0)
         if cfg["time"]:
@@ -1103,12 +1254,12 @@ class Desk(QMainWindow):
             item.setCheckState(
                 Qt.Checked if item.text() in cfg["features"] else Qt.Unchecked
             )
-        self.record("配置已读取，请点击“运行回归”更新结果。")
 
     def help(self):
         QMessageBox.information(
             self,
             "RegDesk  /  快速开始",
+            "自动分析   导入后点右上角“自动分析”，核对目标和时间列即可开始。可在“回归建模”页继续手动调整。\n\n多表对比   选择左表，点“多表对比”。可分别建模、按键比较差异，或合并后直接分析。\n\n"
             "1   从本地导入 CSV、TSV、TXT、XLSX 或 JSON，也可下载文件直链。\n\n2   加载金融示例后对组合收益删除重复行，以日期一对一左连接市场因子。收益与因子单位均为百分点，数据为模拟值。\n\n3   在回归建模页指定 Y 和 X。日期用于切分，请勿把当天才知道的变量当作事前预测信息。\n\n4   运行后查看测试指标与残差，可导出结果包。切换表或编辑将清空模型，请先导出。\n\n5   数据仅保存在内存，退出前请导出。请只导入可信文件。",
         )
 

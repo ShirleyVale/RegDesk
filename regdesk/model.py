@@ -46,19 +46,7 @@ def design(df, features, nums):
     return x
 
 
-def fit(
-    df,
-    target,
-    features,
-    method=METHODS[0],
-    time="",
-    percent=20,
-    folds=5,
-    seed=42,
-    alpha=1.0,
-):
-    if not features or target in features or time in features or time == target:
-        raise ValueError("请选择独立的因变量、自变量和时间列。")
+def split_data(df, target, time="", percent=20, folds=5, seed=42):
     d = df.copy()
     d.index = np.arange(1, len(d) + 1)
     d[target] = pd.to_numeric(d[target], errors="coerce").replace(
@@ -72,13 +60,6 @@ def fit(
         if stamp.isna().any() or stamp.duplicated().any():
             raise ValueError("时间列须为可解析且唯一的日期时间，请先清理或聚合。")
         d = d.loc[stamp.sort_values().index]
-    nums = [
-        c
-        for c in features
-        if pd.api.types.is_numeric_dtype(d[c]) and not pd.api.types.is_bool_dtype(d[c])
-    ]
-    cats = [c for c in features if c not in nums]
-    x = design(d, features, nums)
     y = d[target]
     tr, te = train_test_split(
         np.arange(len(y)),
@@ -86,7 +67,7 @@ def fit(
         shuffle=not time,
         random_state=None if time else seed,
     )
-    a, b = x.iloc[tr], y.iloc[tr]
+    b = y.iloc[tr]
     if b.nunique() < 2:
         raise ValueError("训练目标恒定，请调整分割。")
     cv = (
@@ -94,8 +75,36 @@ def fit(
         if time
         else KFold(folds, shuffle=True, random_state=seed)
     )
-    if len(a) // (folds + int(bool(time))) < 2:
+    if len(b) // (folds + int(bool(time))) < 2:
         raise ValueError("样本过少，请降低折数。")
+    return d, tr, te, cv
+
+
+def fit(
+    df,
+    target,
+    features,
+    method=METHODS[0],
+    time="",
+    percent=20,
+    folds=5,
+    seed=42,
+    alpha=1.0,
+    *,
+    cv_only=False,
+):
+    if not features or target in features or time in features or time == target:
+        raise ValueError("请选择独立的因变量、自变量和时间列。")
+    d, tr, te, cv = split_data(df, target, time, percent, folds, seed)
+    nums = [
+        c
+        for c in features
+        if pd.api.types.is_numeric_dtype(d[c]) and not pd.api.types.is_bool_dtype(d[c])
+    ]
+    cats = [c for c in features if c not in nums]
+    y = d[target]
+    x = design(d, features, nums)
+    a, b = x.iloc[tr], y.iloc[tr]
     if any(a[c].nunique() > 100 for c in cats):
         raise ValueError("类别超过 100 种。请排除标识符，或将数值文本转为数值。")
     width = len(nums) + sum(a[c].nunique() for c in cats)
@@ -141,6 +150,10 @@ def fit(
                     len(v),
                     *metrics(b.iloc[v], m.predict(a.iloc[v])),
                 ]
+            )
+        if cv_only:
+            return pd.DataFrame(
+                scores, columns=["样本", "拟合数", "评估数", "R²", "RMSE", "MAE"]
             )
         train(pipe, a, b)
         pred = pipe.predict(x.iloc[te])
