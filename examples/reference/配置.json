@@ -1,0 +1,13 @@
+{
+  "target": "组合收益率",
+  "features": [
+    "市场因子",
+    "规模因子"
+  ],
+  "method": "普通最小二乘 OLS",
+  "time": "日期",
+  "percent": 20,
+  "folds": 5,
+  "seed": 42,
+  "alpha": 1.0
+}

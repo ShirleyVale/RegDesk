@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+*.spec
+build/
+dist/
+tmp/
+private/
+*讲解*
+*讲稿*
+*.zip
+*.exe
+*.log
+.env*
+提交包/
